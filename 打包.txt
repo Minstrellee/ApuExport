@@ -1,0 +1,3 @@
+conda activate apux_export
+cd F:\Code\20260601-ApuX\Tool\script\ApuExport
+pyinstaller --clean --noconfirm .\apu_export.spec
