@@ -674,13 +674,88 @@ class MzmlFile:
         self.path = Path(mzml_path).resolve()
         if not self.path.is_file() or self.path.suffix.lower() != ".mzml":
             raise FileNotFoundError(f"Input must be an mzML file: {self.path}")
+        self.spectrum_offsets, self.index_list_offset = self._read_indexed_spectrum_offsets(self.path)
         self.spectrum_count = 0
         self.max_scan_number = 0
+        self.export_plan: List[Tuple[int, int]] = []
+        last_ms1_scan = 0
+        indexed_total = len(self.spectrum_offsets)
         for spectrum in self._iter_spectra(decode_arrays=False):
             self.spectrum_count += 1
             self.max_scan_number = max(self.max_scan_number, spectrum.scan_number)
+            if indexed_total and (self.spectrum_count == 1 or self.spectrum_count % 1000 == 0 or self.spectrum_count == indexed_total):
+                print_progress("Read mzML metadata progress", self.spectrum_count, indexed_total, final=(self.spectrum_count == indexed_total))
+            if spectrum.ms_level == 1:
+                last_ms1_scan = spectrum.scan_number
+                self.export_plan.append((spectrum.index, last_ms1_scan))
+            elif spectrum.ms_level == 2:
+                self.export_plan.append((spectrum.index, last_ms1_scan))
+        if indexed_total != self.spectrum_count:
+            self.spectrum_offsets = []
+            self.index_list_offset = 0
         self.width = max(6, len(str(max(1, self.max_scan_number))))
 
+    @staticmethod
+    def _scan_spectrum_offsets(path: Path, file_size: int) -> Tuple[List[int], int]:
+        """Locate spectrum start tags in a plain mzML byte stream without decoding peak arrays."""
+        offsets: List[int] = []
+        pattern = re.compile(br"<spectrum(?=[\s>])", flags=re.IGNORECASE)
+        block_size = 8 * 1024 * 1024
+        overlap = b""
+        position = 0
+        try:
+            with path.open("rb") as handle:
+                while True:
+                    block = handle.read(block_size)
+                    if not block:
+                        break
+                    data = overlap + block
+                    data_start = position - len(overlap)
+                    for match in pattern.finditer(data):
+                        offset = data_start + match.start()
+                        if not offsets or offset != offsets[-1]:
+                            offsets.append(offset)
+                    position += len(block)
+                    overlap = data[-64:]
+        except OSError:
+            return [], 0
+        return offsets, file_size
+
+    @staticmethod
+    def _read_indexed_spectrum_offsets(path: Path) -> Tuple[List[int], int]:
+        """Read indexedmzML offsets, or construct equivalent offsets for a standard plain mzML file."""
+        try:
+            file_size = path.stat().st_size
+            if file_size <= 0:
+                return [], 0
+            with path.open("rb") as handle:
+                handle.seek(max(0, file_size - min(file_size, 262144)))
+                tail = handle.read()
+                offset_match = re.search(br"<indexListOffset>\s*(\d+)\s*</indexListOffset>", tail, flags=re.IGNORECASE)
+                if offset_match:
+                    index_list_offset = int(offset_match.group(1))
+                    if 0 <= index_list_offset < file_size:
+                        handle.seek(index_list_offset)
+                        index_data = handle.read()
+                        spectrum_index = re.search(
+                            br"<index\b[^>]*\bname\s*=\s*[\"']spectrum[\"'][^>]*>(.*?)</index>",
+                            index_data,
+                            flags=re.IGNORECASE | re.DOTALL,
+                        )
+                        if spectrum_index is not None:
+                            offsets = [
+                                int(match.group(1))
+                                for match in re.finditer(
+                                    br"<offset\b[^>]*>\s*(\d+)\s*</offset>",
+                                    spectrum_index.group(1),
+                                    flags=re.IGNORECASE,
+                                )
+                            ]
+                            if offsets and offsets == sorted(offsets) and offsets[-1] < index_list_offset:
+                                return offsets, index_list_offset
+        except (OSError, ValueError):
+            return [], 0
+        return MzmlFile._scan_spectrum_offsets(path, file_size)
     @staticmethod
     def _decode_binary_array(binary_array: ET.Element) -> Tuple[Optional[str], List[float]]:
         params = _mzml_cv_params(binary_array)
@@ -2074,13 +2149,93 @@ def _write_peak_lines(handle, mzs: Sequence[float], intensities: Sequence[float]
         handle.write(f"{mz_fmt.format(mz)} {intensity_fmt.format(intensity)}\n")
 
 
-def _write_export_headers(raw: ThermoRaw, handles: Sequence[object]) -> None:
+def _header_duration_seconds(first_rt_seconds: Optional[float], last_rt_seconds: Optional[float]) -> str:
+    try:
+        first = float(first_rt_seconds or 0.0)
+        last = float(last_rt_seconds or 0.0)
+    except (TypeError, ValueError):
+        return "0"
+    return str(max(0, int(round(last - first))))
+
+
+def _header_instrument_name(vendor: str, instrument: object, fallback: str) -> str:
+    name = " ".join(safe_text(instrument).replace("->", " ").split())
+    if not name:
+        return fallback
+    if vendor.lower() in name.lower():
+        return name
+    return f"{vendor}_{name}"
+
+
+def _is_truthy(value: object) -> bool:
+    if isinstance(value, bool):
+        return value
+    return safe_text(value).strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _acquisition_type_from_ms2_samples(samples: Sequence[Tuple[str, Optional[float]]]) -> str:
+    if not samples:
+        return "DDA"
+    wide_windows = 0
+    checked = 0
+    for scan_filter, isolation_width in samples:
+        text = safe_text(scan_filter).lower()
+        if any(token in text for token in ("dia", "swath", "all ion", "aif", "wideband")):
+            return "DIA"
+        checked += 1
+        try:
+            if isolation_width is not None and float(isolation_width) >= 5.0:
+                wide_windows += 1
+        except (TypeError, ValueError):
+            pass
+    return "DIA" if checked and wide_windows * 2 >= checked else "DDA"
+
+
+def _write_standard_export_headers(
+    handles: Sequence[object],
+    creation_date: str,
+    source_name: str,
+    instrument_name: str,
+    duration_seconds: str,
+    acquisition_type: str,
+    comment: str = "",
+) -> None:
     for handle in handles:
-        handle.write(f"H\tCreationDate\t{raw.creation_date()}\n")
+        handle.write(f"H\tCreationDate\t{creation_date}\n")
         handle.write("H\tExtractor\tApuExport\n")
-        handle.write(f"H\tSource file\t{Path(raw.raw_path).name}\n")
-        comment = raw.comment()
+        handle.write(f"H\tSource file\t{source_name}\n")
+        handle.write("H\tDataType\tCentroided\n")
+        handle.write(f"H\tInstrument\t{instrument_name}\n")
+        handle.write(f"H\tDuration\t{duration_seconds}\n")
+        handle.write(f"H\t{acquisition_type}\n")
         handle.write(f"H\tComments\t{comment}\n")
+
+
+def _raw_acquisition_type(raw: ThermoRaw, max_ms2_samples: int = 250) -> str:
+    samples: List[Tuple[str, Optional[float]]] = []
+    for scan in range(raw.first_scan, raw.last_scan + 1):
+        if raw.ms_order(scan) != 2:
+            continue
+        samples.append((raw.scan_filter(scan), raw.isolation_width(scan)))
+        if len(samples) >= max_ms2_samples:
+            break
+    return _acquisition_type_from_ms2_samples(samples)
+
+
+def _raw_duration_seconds(raw: ThermoRaw) -> str:
+    return _header_duration_seconds(raw.rt_seconds(raw.first_scan), raw.rt_seconds(raw.last_scan))
+
+
+def _write_export_headers(raw: ThermoRaw, handles: Sequence[object]) -> None:
+    _write_standard_export_headers(
+        handles,
+        raw.creation_date(),
+        Path(raw.raw_path).name,
+        _header_instrument_name("Thermo", raw.instrument_names(), "Thermo_RAW"),
+        _raw_duration_seconds(raw),
+        _raw_acquisition_type(raw),
+        raw.comment(),
+    )
 
 
 def _write_export_scan(
@@ -2172,7 +2327,7 @@ def _mzml_export_scan_id(spectrum: MzmlSpectrum, width: int) -> str:
 
 
 def _write_mzml_export_spectrum(
-    data: MzmlFile,
+    width: int,
     ms1,
     ms2,
     spectrum: MzmlSpectrum,
@@ -2188,7 +2343,7 @@ def _write_mzml_export_spectrum(
     bpm = spectrum.bpm if spectrum.bpm is not None else calc_bpm
     tic = spectrum.tic if spectrum.tic is not None else calc_tic
     scan = spectrum.scan_number
-    scan_id = _mzml_export_scan_id(spectrum, data.width)
+    scan_id = _mzml_export_scan_id(spectrum, width)
     native_id = spectrum.spectrum_id
     if spectrum.ms_level == 1:
         ms1.write(f"S\t{scan_id}\t{scan_id}\n")
@@ -2245,17 +2400,163 @@ def export_mzml_ms_single(data: MzmlFile, out_dir: str, mz_decimals: int, intens
         for index, spectrum in enumerate(data.iter_spectra(), start=1):
             if index == 1 or index % 1000 == 0 or index == data.spectrum_count:
                 print_progress("Export mzML .ms1/.ms2 progress", index, data.spectrum_count, final=(index == data.spectrum_count))
-            add_ms1, add_ms2, last_ms1_scan = _write_mzml_export_spectrum(data, ms1, ms2, spectrum, last_ms1_scan, header_only, mz_decimals, intensity_decimals)
+            add_ms1, add_ms2, last_ms1_scan = _write_mzml_export_spectrum(data.width, ms1, ms2, spectrum, last_ms1_scan, header_only, mz_decimals, intensity_decimals)
             n_ms1 += add_ms1
             n_ms2 += add_ms2
     return ms1_path, ms2_path, n_ms1, n_ms2
 
 
-def export_mzml_ms(data: MzmlFile, out_dir: str, workers: int = 1, mz_decimals: int = 5, intensity_decimals: int = 1, header_only: bool = False) -> Tuple[Path, Path, int, int]:
+def _read_mzml_spectrum_at(handle, start_offset: int, end_offset: int, index: int) -> MzmlSpectrum:
+    handle.seek(start_offset)
+    fragment = handle.read(end_offset - start_offset)
+    start_match = re.search(br"<spectrum\b", fragment)
+    end_match = re.search(br"</spectrum\s*>", fragment[start_match.start() :] if start_match else b"")
+    if start_match is None or end_match is None:
+        raise ValueError(f"Cannot locate indexed mzML spectrum {index} at byte offset {start_offset}")
+    spectrum_bytes = fragment[start_match.start() : start_match.start() + end_match.end()]
+    try:
+        element = ET.fromstring(spectrum_bytes)
+    except ET.ParseError as exc:
+        raise ValueError(f"Cannot parse indexed mzML spectrum {index}: {exc}") from exc
+    return MzmlFile._parse_spectrum(index, element, decode_arrays=True)
+
+def _build_mzml_parallel_plan(data: MzmlFile) -> List[Tuple[int, int, int, int]]:
+    if len(data.spectrum_offsets) != data.spectrum_count or data.index_list_offset <= 0:
+        return []
+    plan: List[Tuple[int, int, int, int]] = []
+    for index, last_ms1_scan in data.export_plan:
+        if index < 0 or index >= len(data.spectrum_offsets):
+            return []
+        start_offset = data.spectrum_offsets[index]
+        end_offset = data.spectrum_offsets[index + 1] if index + 1 < len(data.spectrum_offsets) else data.index_list_offset
+        if end_offset <= start_offset:
+            return []
+        plan.append((index, last_ms1_scan, start_offset, end_offset))
+    return plan
+
+
+def _export_mzml_ms_worker(
+    mzml_path: str,
+    tmp_dir: str,
+    stem: str,
+    width: int,
+    mz_decimals: int,
+    intensity_decimals: int,
+    chunk_id: int,
+    chunk: List[Tuple[int, int, int, int]],
+    header_only: bool,
+) -> Tuple[int, str, str, int, int]:
+    part_dir = _ensure_worker_tmp_dir(tmp_dir)
+    part_ms1 = part_dir / f"{chunk_id:04d}.ms1.part"
+    part_ms2 = part_dir / f"{chunk_id:04d}.ms2.part"
+    n_ms1 = 0
+    n_ms2 = 0
+    with open(mzml_path, "rb") as source, part_ms1.open("w", encoding="utf-8", newline="\n") as ms1, part_ms2.open("w", encoding="utf-8", newline="\n") as ms2:
+        for index, last_ms1_scan, start_offset, end_offset in chunk:
+            spectrum = _read_mzml_spectrum_at(source, start_offset, end_offset, index)
+            add_ms1, add_ms2, _ = _write_mzml_export_spectrum(
+                width,
+                ms1,
+                ms2,
+                spectrum,
+                last_ms1_scan,
+                header_only,
+                mz_decimals,
+                intensity_decimals,
+            )
+            n_ms1 += add_ms1
+            n_ms2 += add_ms2
+    return chunk_id, str(part_ms1), str(part_ms2), n_ms1, n_ms2
+
+
+def export_mzml_ms_parallel(
+    data: MzmlFile,
+    out_dir: str,
+    workers: int,
+    mz_decimals: int,
+    intensity_decimals: int,
+    header_only: bool = False,
+    export_chunk_size: int = 1000,
+) -> Tuple[Path, Path, int, int]:
+    out = Path(out_dir).resolve()
+    out.mkdir(parents=True, exist_ok=True)
+    stem = data.path.stem
+    ms1_path = out / f"{stem}.ms1"
+    ms2_path = out / f"{stem}.ms2"
+    plan = _build_mzml_parallel_plan(data)
+    chunks = _chunk_items_by_size(plan, export_chunk_size)
+    if not chunks:
+        with ms1_path.open("w", encoding="utf-8", newline="\n") as ms1, ms2_path.open("w", encoding="utf-8", newline="\n") as ms2:
+            _write_mzml_export_headers(data, (ms1, ms2))
+        return ms1_path, ms2_path, 0, 0
+
+    worker_count = _parallel_worker_count(workers, chunks)
+    _print_chunk_plan("mzML MS1/MS2 export plan", chunks, export_chunk_size, worker_count)
+    tmp_dir = Path(tempfile.mkdtemp(prefix=".apu_mzml_ms_", dir=str(out)))
+    try:
+        results: List[Tuple[int, str, str, int, int]] = []
+        with ProcessPoolExecutor(max_workers=worker_count) as executor:
+            futures = [
+                executor.submit(
+                    _export_mzml_ms_worker,
+                    str(data.path),
+                    str(tmp_dir),
+                    stem,
+                    data.width,
+                    mz_decimals,
+                    intensity_decimals,
+                    chunk_id,
+                    chunk,
+                    header_only,
+                )
+                for chunk_id, chunk in enumerate(chunks)
+            ]
+            for future in as_completed(futures):
+                results.append(future.result())
+                done = len(results)
+                print_progress("Export worker progress", done, len(chunks), final=(done == len(chunks)))
+
+        results.sort(key=lambda item: item[0])
+        n_ms1 = sum(item[3] for item in results)
+        n_ms2 = sum(item[4] for item in results)
+        tmp_ms1 = tmp_dir / f"{stem}.ms1"
+        tmp_ms2 = tmp_dir / f"{stem}.ms2"
+        with tmp_ms1.open("w", encoding="utf-8", newline="\n") as ms1, tmp_ms2.open("w", encoding="utf-8", newline="\n") as ms2:
+            _write_mzml_export_headers(data, (ms1, ms2))
+            for _, part_ms1, part_ms2, _, _ in results:
+                _append_file(ms1, part_ms1)
+                _append_file(ms2, part_ms2)
+        os.replace(str(tmp_ms1), str(ms1_path))
+        os.replace(str(tmp_ms2), str(ms2_path))
+        return ms1_path, ms2_path, n_ms1, n_ms2
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+def export_mzml_ms(
+    data: MzmlFile,
+    out_dir: str,
+    workers: int = 1,
+    mz_decimals: int = 5,
+    intensity_decimals: int = 1,
+    header_only: bool = False,
+    export_chunk_size: int = 1000,
+) -> Tuple[Path, Path, int, int]:
     _print_export_start("MS1/MS2")
-    if workers > 1:
-        print("mzML input uses one streaming XML reader; --workers is ignored for this input.", flush=True)
-    return export_mzml_ms_single(data, out_dir, mz_decimals, intensity_decimals, header_only=header_only)
+    if workers <= 1:
+        return export_mzml_ms_single(data, out_dir, mz_decimals, intensity_decimals, header_only=header_only)
+    if not _build_mzml_parallel_plan(data):
+        print("mzML input has no usable spectrum index; --workers is ignored and streaming export is used.", flush=True)
+        return export_mzml_ms_single(data, out_dir, mz_decimals, intensity_decimals, header_only=header_only)
+    return export_mzml_ms_parallel(
+        data,
+        out_dir,
+        workers,
+        mz_decimals,
+        intensity_decimals,
+        header_only=header_only,
+        export_chunk_size=export_chunk_size,
+    )
 
 def _build_export_plan(raw: ThermoRaw) -> List[Tuple[int, int, int]]:
     plan: List[Tuple[int, int, int]] = []
@@ -3387,11 +3688,45 @@ def export_d_mgf(data: BrukerD, out_dir: str, workers: int = 1, mz_decimals: int
     return export_d_mgf_parallel(data, out_dir, workers, mz_decimals, intensity_decimals, export_chunk_size=export_chunk_size)
 
 
+def _d_header_metadata_value(data: BrukerD, names: Sequence[str]) -> str:
+    metadata = global_metadata_dict(data)
+    for name in names:
+        value = safe_text(metadata.get(name, "")).strip()
+        if value:
+            return value
+    return ""
+
+
+def _d_duration_seconds(data: BrukerD) -> str:
+    for column in ("Time", "Rt"):
+        if column not in data.frames.columns:
+            continue
+        values: List[float] = []
+        for value in data.frames[column].tolist():
+            try:
+                values.append(float(value))
+            except (TypeError, ValueError):
+                continue
+        if values:
+            return _header_duration_seconds(min(values), max(values))
+    return "0"
+
+
+def _d_acquisition_type(data: BrukerD) -> str:
+    return "DIA" if not data.dia_frame_info.empty and not data.dia_windows.empty else "DDA"
+
+
 def _write_d_export_headers(data: BrukerD, handles: Sequence[object]) -> None:
-    for handle in handles:
-        handle.write(f"H\tCreationDate\t{data.creation_date()}\n")
-        handle.write("H\tExtractor\tApuExport\n")
-        handle.write(f"H\tSource file\t{data.path.name}\n")
+    model = _d_header_metadata_value(data, ("InstrumentName", "InstrumentFamily"))
+    vendor = _d_header_metadata_value(data, ("InstrumentVendor",)) or "Bruker"
+    _write_standard_export_headers(
+        handles,
+        data.creation_date(),
+        data.path.name,
+        _header_instrument_name(vendor, model, "Bruker_timsTOF"),
+        _d_duration_seconds(data),
+        _d_acquisition_type(data),
+    )
 
 
 D_MOBILITY_DECIMALS = 3
@@ -3736,13 +4071,54 @@ def _wiff_native_id(data: WiffFile, experiment_index: int, scan_index: int) -> s
     return f"sample={data.sample_index} experiment={experiment_index} cycle={scan_index}"
 
 
+def _wiff_acquisition_type(data: WiffFile) -> str:
+    for experiment_index in range(data.experiment_count):
+        details = data.experiment_details(experiment_index)
+        if _is_truthy(getattr(details, "IsSwath", False)):
+            return "DIA"
+        name = safe_text(getattr(details, "Name", "")).lower()
+        if "swath" in name or " dia" in f" {name}":
+            return "DIA"
+    return "DDA"
+
+
+def _wiff_duration_seconds(data: WiffFile) -> str:
+    candidate = None
+    for experiment_index in range(data.experiment_count):
+        if data.experiment_scan_count(experiment_index) <= 0:
+            continue
+        candidate = experiment_index
+        if data.ms_order(experiment_index) == 1:
+            break
+    if candidate is None:
+        return "0"
+    experiment = data.experiment(candidate)
+    try:
+        last_index = data.experiment_scan_count(candidate) - 1
+        first_info = experiment.GetMassSpectrumInfo(0)
+        last_info = experiment.GetMassSpectrumInfo(last_index)
+        first_rt = _wiff_rt_seconds(first_info)
+        end_rt_min = _safe_float_attr(last_info, "EndRT")
+        last_rt = end_rt_min * 60.0 if end_rt_min is not None else _wiff_rt_seconds(last_info)
+        return _header_duration_seconds(first_rt, last_rt)
+    finally:
+        dispose = getattr(experiment, "Dispose", None)
+        if dispose is not None:
+            try:
+                dispose()
+            except Exception:
+                pass
+
+
 def _write_wiff_export_headers(data: WiffFile, handles: Sequence[object]) -> None:
-    for handle in handles:
-        handle.write(f"H\tCreationDate\t{data.creation_date()}\n")
-        handle.write("H\tExtractor\tApuExport\n")
-        handle.write(f"H\tSource file\t{data.path.name}\n")
-        handle.write(f"H\tInstrument\t{data.instrument_name()}\n")
-        handle.write("H\tDataType\tSpectrum\n")
+    _write_standard_export_headers(
+        handles,
+        data.creation_date(),
+        data.path.name,
+        _header_instrument_name("SCIEX", data.instrument_name(), "SCIEX_WIFF"),
+        _wiff_duration_seconds(data),
+        _wiff_acquisition_type(data),
+    )
 
 
 def _write_wiff_export_spectrum(
@@ -4983,7 +5359,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--export-mzml", action="store_true", help="Export spectra to <inputname>.mzML")
     parser.add_argument("--export-mgf", action="store_true", help="Export MS/MS spectra to <inputname>.mgf")
     parser.add_argument("--workers", type=int, default=1, help="Worker processes for --export-ms, --export-mzml, and --export-mgf; default: 1")
-    parser.add_argument("--export-chunk-size", type=int, default=1000, help="Spectra per parallel export chunk; default: 1000")
+    parser.add_argument("--export-chunk-size", type=int, default=3000, help="Spectra per parallel export chunk; default: 3000")
     parser.add_argument("--mz-decimals", type=int, default=5, help="Decimal places for exported peak m/z values; default: 5")
     parser.add_argument("--intensity-decimals", type=int, default=1, help="Decimal places for exported peak intensity values; default: 1")
     return parser
@@ -5101,6 +5477,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 mz_decimals=args.mz_decimals,
                 intensity_decimals=args.intensity_decimals,
                 header_only=args.header_only,
+                export_chunk_size=args.export_chunk_size,
             )
             print(f"Exported MS1: {ms1_path} ({n_ms1} scans)")
             print(f"Exported MS2: {ms2_path} ({n_ms2} scans)")
