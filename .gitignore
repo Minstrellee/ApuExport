@@ -1,0 +1,30 @@
+
+
+# Generated and local-only artifacts
+__pycache__/
+.pytest_cache/
+.idea/
+.runs/
+.cache/
+build/
+dist/
+*.py[cod]
+*.log
+*.key
+*.pem
+*.exe
+*.dll
+*.pyd
+*.obj
+*.exp
+*.lib
+*.pdb
+*.raw
+*.ms.x
+*.fasta.x
+*.index.x
+*.quant.x
+*.writing.*
+
+# Generated and local-only artifacts
+

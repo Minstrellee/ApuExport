@@ -1,0 +1,121 @@
+{
+  "date": "2026-11-28",
+  "project": "ApuExport",
+  "sourceDirectory": "ApuExport_202610",
+  "scope": "Source, build scripts, documentation, tests and public INI definitions only; no new runtime binaries, logs, analysis data or storage keys.",
+  "files": [
+    {
+      "path": "ARCHITECTURE.md",
+      "sha256": "f23c0b5f99a627bd2d23a61925d8b4a29881658aa53eb687e50b83f815e9547c"
+    },
+    {
+      "path": "ApuExport.py",
+      "sha256": "066ef5bb7fa74fd633c18515f68821c6ad2fec3e5239ebafbe4147f4b36e68d2"
+    },
+    {
+      "path": "ApuExport.spec",
+      "sha256": "ac20529d0d33cdd9f166a7b4710de66cc385f371afce093fd9bb683aaa7964e4"
+    },
+    {
+      "path": "Convert-PfbPfcToMS.py",
+      "sha256": "aa4e6217a96831612202de715abfc2bcc6f500293309022b1ee0346ba9cdb874"
+    },
+    {
+      "path": "MSData.py",
+      "sha256": "bca257f95b17f09bcc8af4a23df62af783a35430b1c4fe54ac58eb6130dd1e9c"
+    },
+    {
+      "path": "MSFlow.py",
+      "sha256": "3044d44c154a6266681530db1a85589236cf8c7e39c1ef037a112486aafc0e41"
+    },
+    {
+      "path": "MSFunction.py",
+      "sha256": "8d2b42f465558eb143ced232d4fc911a8fa8ec3d83a9f7e6959516a321435ccc"
+    },
+    {
+      "path": "MSFunctionBruker.py",
+      "sha256": "488e5200dbbe927610ed8fa0e45e52b3b5f637af7d20da8e8075b10b69ba21f4"
+    },
+    {
+      "path": "MSFunctionCommon.py",
+      "sha256": "846d1a5800504c150d2199714c2a66c9e6ed5eafba5eba3bae4469f7556b5ca0"
+    },
+    {
+      "path": "MSFunctionMsX.py",
+      "sha256": "c6cc8ccab52b2950e6edd58d479befa52f8a3a1555d0b0abc72400313bad5452"
+    },
+    {
+      "path": "MSFunctionPParse.py",
+      "sha256": "d7147e8c762687131646843120482644a44b8b156982f59db40b90d1a74fc724"
+    },
+    {
+      "path": "MSFunctionSciex.py",
+      "sha256": "ab6fea823f68c7b6b05f3a7c540ade2ed044606ef5d4ac118f59fef5f963a1d6"
+    },
+    {
+      "path": "MSFunctionThermo.py",
+      "sha256": "2fff6c047e6082d56f296a07854647e8fe8497c83bf92c725f26678ab2b38878"
+    },
+    {
+      "path": "MSLogging.py",
+      "sha256": "b1ad779f917396f4d0bf49eb11828607717e6816cbb9b17419bcc4def5a5351c"
+    },
+    {
+      "path": "MSOperator.py",
+      "sha256": "2c3ba70a085fdf7569a3b52e14eba126d6cbcdc9bf338b599d1d302fdf5b504d"
+    },
+    {
+      "path": "MSStaff.py",
+      "sha256": "457d1947e4734eef7ca29c8789198504883f47d2f4da1f512e39416a70e2f029"
+    },
+    {
+      "path": "MSSystem.py",
+      "sha256": "0aa21e4df6d40b0857a7172141976f7d9353fb9d02a69eb8473e935cbd099b25"
+    },
+    {
+      "path": "MSTask.py",
+      "sha256": "684f50916f7d2e43b5ad8a8fdef278819839695e8aa494cf487ba4e36f4877bd"
+    },
+    {
+      "path": "MSTool.py",
+      "sha256": "59625dd6b29dc6b0c3f0d9b5aa64923493c6091c69ba552513a1b31d7a696f0f"
+    },
+    {
+      "path": "native/README.md",
+      "sha256": "75fe0e31ff1655aedaa12657226c601955100403380541b12f2c21c1d5857c6d"
+    },
+    {
+      "path": "native/__init__.py",
+      "sha256": "e8563bd3c8d11a3f004f507a239298e1f2fe9e69b6c60e3f1d3891e495ac4d0b"
+    },
+    {
+      "path": "native/centroid2d_accel.c",
+      "sha256": "541a3a229dc0296dd9df104f6a8fc95a2ebedacdf5ef914e6feb49273550e5ba"
+    },
+    {
+      "path": "native/centroid_accel.c",
+      "sha256": "8c075816b1bef114957a909b9cefb8825449cb9934722d6066659acfa0261b8b"
+    },
+    {
+      "path": "ini/aa.ini",
+      "sha256": "94fe426fd558efb5100420b80e1d41dcbb575003a283576a5128e7e92516e677"
+    },
+    {
+      "path": "ini/element.ini",
+      "sha256": "a1ed9406ae90c6897b028ba91e0e5de10eeb5d07f3bc075c47b746806e7a04f5"
+    },
+    {
+      "path": "ini/modification.ini",
+      "sha256": "c3a72182e4c1edbca0a1b024f1f5a5dd60c11f5c0a62c022871b88aa20ce1a3b"
+    },
+    {
+      "path": "ini/modification_bricks.ini",
+      "sha256": "10cc65e0bd94b837adf410ab7ae4db39668ac147ed65b92996b293626f207fa9"
+    },
+    {
+      "path": "ini/unimod.ini",
+      "sha256": "67dd77fc849693f482c160fc12f30218839aefb97c59d38cfa2357acf76be166"
+    }
+  ],
+  "hashBasis": "Git blob bytes"
+}
